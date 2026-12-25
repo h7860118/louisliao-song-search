@@ -304,6 +304,11 @@
     
     /* 修正：分拆為兩個不同顏色樣式的標籤，避免跑色 */
     .badge-piano-solo { background-color: #fdf2f8; color: #be185d; border: 1px solid #fbcfe8; } /* 帶有「鋼琴版」關鍵字的粉色標籤 */
+    /* 其他版本標籤（來自「版本對照」表，只標示有無） */
+    .badge-extra-simp { background-color: #eef2ff; color: #4338ca; border: 1px solid #c7d2fe; }
+    .badge-extra-single { background-color: #ecfeff; color: #0e7490; border: 1px solid #a5f3fc; }
+    .badge-extra-midi { background-color: #f1f5f9; color: #334155; border: 1px solid #cbd5e1; }
+    .extra-label { font-size: 12px; color: #64748b; font-weight: 600; white-space: nowrap; }
     .badge-solo { background-color: #f0fdf4; color: #166534; border: 1px solid #bbf7d0; }       /* 單純鋼琴獨奏的綠色標籤 */
 
     .links {
@@ -555,6 +560,13 @@
       "https://docs.google.com/spreadsheets/d/1u4_D5REmMdf-OE3BcblTutLARzvQ98Jg_ht2vNZF1j8/gviz/tq?tqx=out:csv"
     ];
 
+    // 「版本對照（曲目搜尋用）」：獨奏編號 → 簡譜版／單行簡譜／MIDI 有無（每日由 Apps Script 自動更新）
+    const TAGS_URL = "https://docs.google.com/spreadsheets/d/1eojIJx3VDSyHYmcaMZ5K-ez0va0dIFW_L-UzGg5xM8Q/gviz/tq?tqx=out:csv";
+    let versionTags = {};
+    let orphanTags = [];
+    let lastList = null;
+    let lastKw = "";
+
     let songs = [];
     let debounceTimer;
 
@@ -594,7 +606,8 @@
       songs = [];
       let successCount = 0;
 
-      for (const url of CSV_URLS) {
+      for (let sheetIdx = 0; sheetIdx < CSV_URLS.length; sheetIdx++) {
+        const url = CSV_URLS[sheetIdx];
         try {
           const res = await fetch(url);
           if (!res.ok) continue;
@@ -608,7 +621,8 @@
               const cleanYt    = c[1]?.replace(/^"|"$/g, '') || '';
               return {
                 title:      cleanTitle,
-                youtubeUrl: cleanYt
+                youtubeUrl: cleanYt,
+                sourceIdx:  sheetIdx
               };
             })
             .filter(s => s.title && s.title !== "歌名" && s.title !== "曲目");
@@ -676,6 +690,8 @@
     }
 
     function render(list, kw) {
+      lastList = list;
+      lastKw = kw;
       if (!list.length) {
         statusEl.textContent = "";
         
@@ -724,10 +740,20 @@
             badgeHtml = `<span class="version-badge badge-solo">鋼琴獨奏</span>`;
           }
 
+          // 其他版本標籤：獨奏譜表用編號對照；聽編樂譜表用歌名備援對照（落單版本）
+          let extraBadges = '';
+          if (s.sourceIdx === 0) {
+            const m = s.title.match(/^\s*(\d+)[\.、]/);
+            extraBadges = badgesFromFlags(m ? versionTags[m[1]] : null);
+          } else if (s.sourceIdx === 6) {
+            extraBadges = badgesFromFlags(findOrphanFlags(s.title));
+          }
+
           return `
             <div class="card">
               <div class="song-title-wrap">
                 ${badgeHtml}
+                ${extraBadges}
                 <div class="song-title">${s.title}</div>
               </div>
               <div class="links">
@@ -750,7 +776,69 @@
       searchEl.focus();
     };
 
+    const STRONG_WORDS = ['鋼琴原調獨奏樂譜','單行簡譜','簡譜版','聽編樂譜','鋼琴伴奏版','伴奏版','演奏版','獨奏樂譜','鋼琴版','聽編','單行','簡譜','改編','louisliao','midi檔','midi','cm'];
+    function strongKey(text) {
+      let s = String(text || '').normalize('NFKC').toLowerCase();
+      s = s.replace(/^\s*\d+[\.、\s]\s*/, '');
+      s = s.replace(/\.(pdf|mid|jpg|jpeg|png)$/i, '');
+      STRONG_WORDS.forEach(w => { s = s.split(w).join(''); });
+      s = s.replace(/[\s\-—–_+&＋:：,，、\.。·・()（）\[\]【】'"“”’]/g, '');
+      return s.trim();
+    }
+    function findOrphanFlags(title) {
+      const ck = strongKey(title);
+      if (!ck) return null;
+      let best = null;
+      orphanTags.forEach(o => {
+        if (!o.key) return;
+        if (ck === o.key) { best = o; return; }
+        if (ck.startsWith(o.key)) {
+          const rest = ck.slice(o.key.length);
+          if (/^[\u4e00-\u9fff]+$/.test(rest) && (!best || o.key.length > best.key.length)) best = o;
+        }
+      });
+      return best ? best.flags : null;
+    }
+    function badgesFromFlags(t) {
+      if (!t || (!t.simp && !t.single && !t.midi)) return '';
+      return '' +
+        (t.simp   ? `<span class="version-badge badge-extra-simp">簡譜版</span>` : '') +
+        (t.single ? `<span class="version-badge badge-extra-single">單行簡譜</span>` : '') +
+        (t.midi   ? `<span class="version-badge badge-extra-midi">MIDI</span>` : '');
+    }
+
+    async function loadVersionTags() {
+      try {
+        const res = await fetch(TAGS_URL);
+        if (!res.ok) return;
+        const text = await res.text();
+        const rows = parseCSVLine(text).slice(1);
+        const map = {};
+        const orphans = [];
+        rows.forEach(r => {
+          const num = (r[0] || '').trim();
+          const flags = {
+            simp:   (r[2] || '').trim() !== '',
+            single: (r[3] || '').trim() !== '',
+            midi:   (r[4] || '').trim() !== ''
+          };
+          if (/^\d+$/.test(num)) {
+            map[num] = flags;
+          } else if ((r[1] || '').trim()) {
+            // 落單版本（沒有獨奏譜）：用強正規化 key 供聽編卡備援對照
+            orphans.push({ key: strongKey(r[1]), flags: flags });
+          }
+        });
+        versionTags = map;
+        orphanTags = orphans;
+        if (lastList) render(lastList, lastKw);
+      } catch (e) {
+        console.error("載入版本對照失敗", e);
+      }
+    }
+
     loadAllCSVs();
+    loadVersionTags();
   </script>
 
 </body>
